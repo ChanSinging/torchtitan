@@ -18,9 +18,11 @@ from torch.distributed.pipelining.schedules import (
 from torch.distributed.pipelining.stage import _PipelineStageBase, PipelineStage
 
 from torchtitan.distributed.pipeline_parallel import (
+    _splits_backward,
     get_module_fqns_per_model_part,
     pipeline_llm,
 )
+from torchtitan.distributed.split_backward_remat import enable_split_backward_remat
 from torchtitan.models.base.model import BaseModel
 
 from .cache import PPRankLocalCache
@@ -63,6 +65,11 @@ def _swap_in_attn_res_stages(
     raise RuntimeError(f"Unexpected pipeline schedule class {type(schedule).__name__}.")
 
 
+def _is_loop_style(stage_to_rank: dict[int, int], pp: int) -> bool:
+    """Whether ``stage_to_rank`` follows the loop-style assignment ``stage % pp``."""
+    return all(rank == stage % pp for stage, rank in stage_to_rank.items())
+
+
 def _require_loop_style(
     schedule: _PipelineSchedule, stage_to_rank: dict[int, int], pp: int
 ) -> None:
@@ -79,9 +86,17 @@ def _require_loop_style(
             )
 
 
-def pipeline_kimi_k3(model: BaseModel, *, attn_res_cache: bool = True, **kwargs):
+def pipeline_kimi_k3(
+    model: BaseModel, *, attn_res_cache: bool | None = None, **kwargs
+):
     """pipelining_fn for Kimi K3; with attn_res_cache a hop carries only the blocks the
-    receiving rank lacks, without it the whole stack, and every rank must agree."""
+    receiving rank lacks, without it the whole stack, and every rank must agree.
+
+    When ``attn_res_cache`` is ``None`` (the default), loop-style schedules
+    enable the rank cache while non-loop schedules (such as V-shaped
+    ``ZBVZeroBubble`` and ``DualPipeV``) automatically fall back to whole-stack
+    transport.
+    """
     parallelism = kwargs["parallelism"]
     split = parallelism.pipeline_parallel_module_fqns_per_model_part
     if split is None:
@@ -101,11 +116,20 @@ def pipeline_kimi_k3(model: BaseModel, *, attn_res_cache: bool = True, **kwargs)
     )
 
     stages = _swap_in_attn_res_stages(pp_schedule)
+    if _splits_backward(pp_schedule):
+        enable_split_backward_remat(stages)
     stage_to_rank = dict(stages[0].stage_index_to_group_rank)
-    if attn_res_cache:
-        _require_loop_style(
-            pp_schedule, stage_to_rank, kwargs["parallelism_context"].pp
-        )
+    pp_degree = kwargs["parallelism_context"].pp
+    if attn_res_cache is None:
+        attn_res_cache = _is_loop_style(stage_to_rank, pp_degree)
+        if not attn_res_cache:
+            logger.info(
+                "Disabling attn_res_cache for non-loop schedule %s; using whole-stack "
+                "block transport.",
+                type(pp_schedule).__name__,
+            )
+    elif attn_res_cache:
+        _require_loop_style(pp_schedule, stage_to_rank, pp_degree)
     model_config = kwargs["model_config"]
     layer_cfgs = model_config.layers
     n_layers = len(layer_cfgs)

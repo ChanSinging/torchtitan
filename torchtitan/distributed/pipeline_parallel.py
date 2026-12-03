@@ -32,6 +32,7 @@ from torchtitan.config import TORCH_DTYPE_MAP, TrainingConfig
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed import ParallelismContext
 from torchtitan.distributed.activation_remat import ActivationRematConfig
+from torchtitan.distributed.split_backward_remat import enable_split_backward_remat
 from torchtitan.models.base.model import BaseModel
 from torchtitan.models.base.module import ModuleDict, ModuleList
 from torchtitan.models.common.decoder import Decoder
@@ -160,6 +161,7 @@ def pipeline_llm(
     )
     if _splits_backward(pp_schedule):
         _disable_inplace_wgrad_accum(model_parts)
+        enable_split_backward_remat(stages)
 
     # This is used in the train loop to determine whether to pass in the input_ids and labels
     has_first_stage = False
